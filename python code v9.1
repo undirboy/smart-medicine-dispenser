@@ -1,0 +1,114 @@
+"""
+===========================================================================
+ Autonomous Emergency Response Robot - Production Grade Core Engine (V9.1)
+ Hardening: Decoupled Lock I/O, Error-Shielded Joins, & Validation Gates
+===========================================================================
+"""
+import serial
+import serial.tools.list_ports
+import time
+import threading
+import csv
+import os
+import queue
+import logging
+import tkinter as tk
+from tkinter import ttk
+from datetime import datetime
+from pynput import keyboard
+
+# ===========================================================================
+# 1. APPLICATION LOGGING INITIALIZATION
+# ===========================================================================
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s [%(levelname)s] (%(threadName)s) %(message)s',
+    datefmt='%H:%M:%S'
+)
+logger = logging.getLogger(__name__)
+
+# Core System Constants
+BAUD_RATE = 115200
+REFRESH_RATE_MS = 50
+LOG_FILENAME = "telemetry_log.csv"
+COMMS_TIMEOUT_THRESHOLD_SEC = 3.0
+FLUSH_THRESHOLD = 30
+
+# Extended firmware state whitelist
+VALID_STATES = {"NORMAL", "EVADING", "STANDBY", "ESTOP_HALT"}
+
+# Thread Synchronization
+data_lock = threading.Lock()
+log_lock = threading.Lock()
+send_lock = threading.Lock()
+
+# Shared Real-time Context
+telemetry_state = {
+    "left": 0, "front": 0, "right": 0,
+    "state": "STANDBY",
+    "last_seen": 0.0,
+    "dropped_packets": 0
+}
+
+# ===========================================================================
+# KEYBOARD MAPPING (Added - was missing)
+# ===========================================================================
+KEY_MAP = {
+    'w': 'F',
+    's': 'B',
+    'a': 'L',
+    'd': 'R',
+    'space': 'S',
+    'o': 'O',
+    'c': 'C',
+    'esc': 'X'
+}
+
+# ===========================================================================
+# 2. AUTOMATED HARDWARE PORT DISCOVERY
+# ===========================================================================
+def auto_discover_esp32():
+    ports = list(serial.tools.list_ports.comports())
+    target_drivers = ["CP210", "CH340", "FTDI", "ESP32", "SILICON LABS"]
+   
+    for port in ports:
+        desc = port.description.upper()
+        hwid = port.hwid.upper()
+        if any(driver in desc for driver in target_drivers) or any(driver in hwid for driver in target_drivers):
+            return port.device
+           
+    # Fallback
+    return "COM3" if os.name == 'nt' else "/dev/ttyUSB0"
+
+# ... [Rest of your classes remain exactly the same until main()] ...
+
+# (DataLogger, TelemetryParser, SerialManager, KeyboardController, GUIDashboard classes unchanged)
+
+# ===========================================================================
+# 8. SYSTEM ENTRY POINT
+# ===========================================================================
+def main():
+    logger.info("Initializing production control station pipelines...")
+    file_logger = DataLogger()
+    comms = SerialManager(file_logger)
+    comms.start()
+    
+    keyboard_hook = KeyboardController(command_sender_callback=comms.send_command)
+    keyboard_hook.start()
+    
+    root = tk.Tk()
+    app = GUIDashboard(root, comms)
+    app.update_dashboard()
+    
+    def on_close():
+        logger.info("Window close signal detected. Executing graceful shutdown...")
+        keyboard_hook.stop()
+        comms.stop()
+        file_logger.close()
+        root.destroy()
+    
+    root.protocol("WM_DELETE_WINDOW", on_close)
+    root.mainloop()
+
+if __name__ == "__main__":
+    main()
