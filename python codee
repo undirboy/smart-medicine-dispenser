@@ -1,0 +1,471 @@
+"""
+===========================================================================
+ Autonomous Emergency Response Robot - Production Grade Engine
+ Architecture: Strict Thread Lifecycle, Event Throttling, & Safe Descriptors
+===========================================================================
+"""
+
+import serial
+import serial.tools.list_ports
+import time
+import threading
+import csv
+import os
+import queue
+import logging
+import tkinter as tk
+from tkinter import ttk
+from datetime import datetime
+from pynput import keyboard
+
+# ===========================================================================
+# 1. APPLICATION LOGGING INITIALIZATION
+# ===========================================================================
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s [%(levelname)s] %(message)s',
+    datefmt='%H:%M:%S'
+)
+
+# Global Constants
+BAUD_RATE = 115200
+REFRESH_RATE_MS = 50   
+LOG_FILENAME = "telemetry_log.csv"
+COMMS_TIMEOUT_THRESHOLD_SEC = 3.0  
+FLUSH_THRESHOLD = 30  
+
+# Whitelist of legitimate physical states transmitted by the ESP32 firmware
+VALID_STATES = {"NORMAL", "EVADING", "STANDBY"}
+
+# Thread Synchronization Barriers
+data_lock = threading.Lock()
+log_lock = threading.Lock()
+send_lock = threading.Lock()  
+
+# Centralized Bounded Command Queue
+command_queue = queue.Queue(maxsize=10)
+
+# Keyboard Driver Profile Layout
+KEY_MAP = {
+    'w': 'F', 's': 'B', 'a': 'L', 'd': 'R',
+    'space': 'S', 'o': 'O', 'c': 'C', 'esc': 'X'
+}
+
+# Shared Real-time Context Layout
+telemetry_state = {
+    "left": 0, "front": 0, "right": 0,
+    "state": "STANDBY",
+    "last_seen": 0.0,
+    "dropped_packets": 0
+}
+
+# ===========================================================================
+# 2. AUTOMATED HARDWARE PORT DISCOVERY
+# ===========================================================================
+def auto_discover_esp32():
+    ports = list(serial.tools.list_ports.comports())
+    target_drivers = ["CP210", "CH340", "FTDI", "ESP32", "SILICON LABS"]
+    
+    for port in ports:
+        desc = port.description.upper()
+        hwid = port.hwid.upper()
+        if any(driver in desc for driver in target_drivers) or any(driver in hwid for driver in target_drivers):
+            logging.info(f"Target hardware interface discovered on: {port.device} ({port.description})")
+            return port.device
+            
+    return "COM3" if os.name == 'nt' else "/dev/ttyUSB0"
+
+# ===========================================================================
+# 3. BUFFERED PERSISTENT DATA LOGGER MODULE (OS-Level Synced)
+# ===========================================================================
+class DataLogger:
+    def __init__(self, filename=LOG_FILENAME):
+        self.filename = filename
+        file_exists = os.path.exists(self.filename)
+        
+        try:
+            self.file_handle = open(self.filename, mode='a', newline='', encoding='utf-8')
+            self.writer = csv.writer(self.file_handle)
+            self.write_count = 0
+            
+            if not file_exists:
+                self.writer.writerow(["Timestamp", "Command", "Left_Dist", "Front_Dist", "Right_Dist", "State"])
+                self.file_handle.flush()
+        except OSError as e:
+            logging.critical(f"Failed to initialize file logging system descriptor: {e}")
+            raise
+
+    def log_entry(self, current_command, parsed_data):
+        with log_lock:
+            try:
+                timestamp = datetime.now().strftime("%H:%M:%S")
+                self.writer.writerow([
+                    timestamp,
+                    current_command,
+                    parsed_data["left"],
+                    parsed_data["front"],
+                    parsed_data["right"],
+                    parsed_data["state"]
+                ])
+                self.write_count += 1
+                
+                if self.write_count >= FLUSH_THRESHOLD:
+                    self.file_handle.flush()
+                    try:
+                        os.fsync(self.file_handle.fileno())
+                    except OSError:
+                        pass
+                    self.write_count = 0
+            except OSError as e:
+                logging.error(f"Logger persistent file write fault tracked: {e}")
+
+    def close(self):
+        if self.file_handle:
+            with log_lock:
+                try:
+                    self.file_handle.flush()
+                    os.fsync(self.file_handle.fileno())
+                    self.file_handle.close()
+                    logging.info("Buffered CSV file handler fully committed to disk and closed.")
+                except OSError as e:
+                    logging.error(f"Error executing OS-level fsync close: {e}")
+
+# ===========================================================================
+# 4. UPSTREAM TELEMETRY PARSER MODULE (Whitelists & Ranges Verified)
+# ===========================================================================
+class TelemetryParser:
+    @staticmethod
+    def parse(line):
+        try:
+            if line.startswith("DIST:") and "|" in line:
+                dist_part, state_part = line.split("|")
+                left, front, right = map(int, dist_part.replace("DIST:", "").split(","))
+                robot_state = state_part.replace("STATE:", "").strip() 
+                
+                if robot_state in VALID_STATES:
+                    if (0 <= left <= 400) and (0 <= front <= 400) and (0 <= right <= 400):
+                        return {
+                            "left": left,
+                            "front": front,
+                            "right": right,
+                            "state": robot_state,
+                            "last_seen": time.time()
+                        }
+        except ValueError:
+            pass 
+        return None
+
+# ===========================================================================
+# 5. BACKGROUND SERIAL MANAGER (Event-Driven & Cycle-Throttled)
+# ===========================================================================
+class SerialManager:
+    def __init__(self, logger):
+        self.serial_link = None
+        self.connected = False  # Critical initialization for loop logic
+        self.logger = logger
+        
+        self.shutdown_event = threading.Event()
+        
+        self.active_command = 'S'
+        self.last_sent_command = 'S'
+        self.local_dropped_packets = 0
+        
+        self.thread = threading.Thread(target=self._comms_loop)
+        
+    def start(self):
+        self.shutdown_event.clear()
+        self.thread.start()
+        
+    def _clear_command_queue(self):
+        """Atomically purges all elements out of the memory storage pipeline."""
+        try:
+            while True:
+                command_queue.get_nowait()
+        except queue.Empty:
+            pass
+
+    def _comms_loop(self):
+        while not self.shutdown_event.is_set():
+            if not self.connected or not self.serial_link:
+                try:
+                    self._clear_command_queue()
+                    current_port = auto_discover_esp32()
+                    self.serial_link = serial.Serial(current_port, BAUD_RATE, timeout=0.1)
+                    
+                    if self.shutdown_event.wait(2.0):
+                        break
+                    
+                    with data_lock:
+                        telemetry_state["last_seen"] = 0.0
+                    
+                    self.connected = True
+                    logging.info(f"Thread-isolated communication channel active on: {current_port}")
+                    
+                    self.serial_link.write(b"S\n")
+                    with send_lock:
+                        self.last_sent_command = 'S'
+                    self.active_command = 'S'
+                    
+                except (serial.SerialException, OSError) as e:
+                    self.connected = False
+                    self.serial_link = None 
+                    logging.warning(f"Connection link down, retrying socket initialization... ({e})")
+                    if self.shutdown_event.wait(1.0):
+                        break
+                    continue
+            
+            try:
+                # 1. Outbound Queue Extraction Processing
+                try:
+                    while True:
+                        cmd = command_queue.get_nowait()
+                        self.active_command = cmd
+                        try:
+                            self.serial_link.write(f"{cmd}\n".encode('utf-8'))
+                        except serial.SerialException as write_error:
+                            logging.error(f"Serial write execution faulted: {write_error}")
+                            self.connected = False
+                            
+                            # Immediate resource cleanup to clear stale descriptors
+                            if self.serial_link:
+                                try: self.serial_link.close()
+                                except Exception: pass
+                                self.serial_link = None
+                            break
+                except queue.Empty:
+                    pass
+
+                # 2. Inbound Stream Parsing
+                if self.serial_link and self.serial_link.in_waiting > 0:
+                    line = self.serial_link.readline().decode('utf-8', errors='ignore').strip()
+                    if line:
+                        parsed_data = TelemetryParser.parse(line)
+                        if parsed_data:
+                            with data_lock:
+                                telemetry_state.update(parsed_data)
+                            self.logger.log_entry(self.active_command, parsed_data)
+                        else:
+                            self.local_dropped_packets += 1
+                            with data_lock:
+                                telemetry_state["dropped_packets"] = self.local_dropped_packets
+            except (serial.SerialException, OSError) as runtime_error:
+                logging.error(f"Serial interface encountered a hardware fault: {runtime_error}")
+                self.connected = False
+                
+                # Immediate descriptor release
+                if self.serial_link:
+                    try: self.serial_link.close()
+                    except (serial.SerialException, OSError): pass
+                self.serial_link = None
+            
+            # Throttled CPU Interrupt: Yields execution gracefully without pinning processing threads
+            self.shutdown_event.wait(0.005) 
+                    
+    def send_command(self, cmd):
+        with send_lock:
+            if cmd == 'X':
+                self._clear_command_queue()
+            else:
+                if cmd == self.last_sent_command:
+                    return
+
+            try:
+                command_queue.put(cmd, block=False)
+                self.last_sent_command = cmd
+            except queue.Full:
+                try:
+                    command_queue.get_nowait()
+                    command_queue.put(cmd, block=False)
+                    self.last_sent_command = cmd
+                except queue.Full:
+                    pass
+                except queue.Empty:
+                    pass
+                
+    def stop(self):
+        self.shutdown_event.set()
+        
+        if self.serial_link:
+            try:
+                self.serial_link.write(b"S\n")  
+            except (serial.SerialException, OSError):
+                pass
+
+        if self.thread.is_alive():
+            self.thread.join(timeout=2.0)
+            
+        self._clear_command_queue()
+        
+        if self.serial_link:
+            try: self.serial_link.close()
+            except (serial.SerialException, OSError): pass
+            
+        self.serial_link = None
+        logging.info("Background communication event lifecycle cleanly collapsed.")
+
+# ===========================================================================
+# 6. ASYNCHRONOUS KEYBOARD CONTROLLER MODULE
+# ===========================================================================
+class KeyboardController:
+    def __init__(self, command_sender_callback):
+        self.send_cmd = command_sender_callback
+        self.listener = None
+        self.pressed_keys = set()
+
+    def start(self):
+        self.listener = keyboard.Listener(on_press=self._on_press, on_release=self._on_release)
+        self.listener.start()
+
+    def stop(self):
+        if self.listener:
+            self.listener.stop()
+            # Absolute teardown block guarantees hooks cleanly unregister
+            self.listener.join(timeout=1.0)
+            logging.info("Asynchronous system keyboard listener hooks released.")
+
+    def _on_press(self, key):
+        try:
+            key_char = key.char.lower() if hasattr(key, 'char') and key.char else None
+        except AttributeError:
+            key_char = None
+
+        if key == keyboard.Key.space:   key_name = 'space'
+        elif key == keyboard.Key.esc:   key_name = 'esc'
+        else:                           key_name = key_char
+
+        if key_name in KEY_MAP and key_name not in self.pressed_keys:
+            self.pressed_keys.add(key_name)
+            mapped_cmd = KEY_MAP[key_name]
+            self.send_cmd(mapped_cmd)
+
+    def _on_release(self, key):
+        try:
+            key_char = key.char.lower() if hasattr(key, 'char') and key.char else None
+        except AttributeError:
+            key_char = None
+
+        if key == keyboard.Key.space:   key_name = 'space'
+        elif key == keyboard.Key.esc:   key_name = 'esc'
+        else:                           key_name = key_char
+
+        if key_name in self.pressed_keys:
+            self.pressed_keys.remove(key_name)
+            if key_name in ['w', 's', 'a', 'd']:
+                self.send_cmd('S')
+
+# ===========================================================================
+# 7. GRAPHICAL USER INTERFACE (Tkinter Dashboard)
+# ===========================================================================
+class GUIDashboard:
+    def __init__(self, root, serial_manager):
+        self.root = root
+        self.comms = serial_manager
+
+        self.root.title("Autonomous Emergency Logistics Dashboard")
+        self.root.geometry("450x600")
+        self.root.configure(bg="#1e1e24")
+
+        style = ttk.Style()
+        style.theme_use('clam')
+        style.configure('TLabel', background='#1e1e24', foreground='#ffffff', font=('Helvetica', 11))
+        style.configure('TButton', font=('Helvetica', 10, 'bold'), background='#2b2d42', foreground='#ffffff')
+
+        self._build_widgets()
+
+    def _build_widgets(self):
+        header = tk.Label(self.root, text="AUTONOMOUS MEDICAL LOGISTICS CORE", font=('Helvetica', 14, 'bold'), bg='#e63946', fg='#ffffff', pady=10)
+        header.pack(fill=tk.X)
+
+        self.conn_label = tk.Label(self.root, text="CONNECTION: SCANNING SERIAL BUS...", font=('Helvetica', 12, 'bold'), bg='#1e1e24', fg='#ffb703', pady=10)
+        self.conn_label.pack()
+
+        self.state_label = tk.Label(self.root, text="SYSTEM STATE: IDLE", font=('Helvetica', 12, 'bold'), bg='#1e1e24', foreground='#ffffff')
+        self.state_label.pack(pady=5)
+
+        self.packet_label = tk.Label(self.root, text="Dropped Packets Count: 0", font=('Helvetica', 10, 'italic'), bg='#1e1e24', fg='#a2a2a6')
+        self.packet_label.pack()
+
+        grid_frame = tk.Frame(self.root, bg='#1e1e24')
+        grid_frame.pack(pady=15)
+
+        self.lbl_left = ttk.Label(grid_frame, text="LEFT\n--- cm", anchor="center", justify="center")
+        self.lbl_front = ttk.Label(grid_frame, text="FRONT\n--- cm", font=('Helvetica', 14, 'bold'), anchor="center", justify="center")
+        self.lbl_right = ttk.Label(grid_frame, text="RIGHT\n--- cm", anchor="center", justify="center")
+
+        self.lbl_left.grid(row=0, column=0, padx=20)
+        self.lbl_front.grid(row=0, column=1, padx=20)
+        self.lbl_right.grid(row=0, column=2, padx=20)
+
+        btn_frame = tk.Frame(self.root, bg='#1e1e24')
+        btn_frame.pack(pady=10)
+
+        ttk.Button(btn_frame, text="↑ FORWARD (W)", command=lambda: self.comms.send_command('F')).grid(row=0, column=1, pady=5)
+        ttk.Button(btn_frame, text="← LEFT (A)", command=lambda: self.comms.send_command('L')).grid(row=1, column=0, padx=5)
+        ttk.Button(btn_frame, text="🛑 HALT (SPACE)", command=lambda: self.comms.send_command('S')).grid(row=1, column=1, padx=5)
+        ttk.Button(btn_frame, text="RIGHT → (D)", command=lambda: self.comms.send_command('R')).grid(row=1, column=2, padx=5)
+        ttk.Button(btn_frame, text="↓ BACKWARD (S)", command=lambda: self.comms.send_command('B')).grid(row=2, column=1, pady=5)
+
+        cargo_frame = tk.Frame(self.root, bg='#1e1e24')
+        cargo_frame.pack(pady=15)
+
+        ttk.Button(cargo_frame, text="🔓 OPEN VAULT (O)", command=lambda: self.comms.send_command('O')).grid(row=0, column=0, padx=10)
+        ttk.Button(cargo_frame, text="🔒 LOCK VAULT (C)", command=lambda: self.comms.send_command('C')).grid(row=0, column=1, padx=10)
+
+        tk.Button(self.root, text="🚨 CRITICAL EMERGENCY STOP (ESC) 🚨", font=('Helvetica', 11, 'bold'), bg='#e63946', fg='#ffffff', command=lambda: self.comms.send_command('X'), bd=0, py=8).pack(fill=tk.X, side=tk.BOTTOM)
+
+    def update_dashboard(self):
+        with data_lock:
+            local_left = telemetry_state['left']
+            local_front = telemetry_state['front']
+            local_right = telemetry_state['right']
+            local_state = telemetry_state['state']
+            local_dropped = telemetry_state['dropped_packets']
+            last_seen_time = telemetry_state['last_seen']
+
+        current_time = time.time()
+        if not self.comms.connected:
+            self.conn_label.config(text="CONNECTION STATUS: SEARCHING FOR ATTACHED CHIP...", fg="#f44336")
+        elif last_seen_time == 0.0 or (current_time - last_seen_time) > COMMS_TIMEOUT_THRESHOLD_SEC:
+            self.conn_label.config(text="CONNECTION STATUS: COMMUNICATION LOST (SILENT)", fg="#ffb703")
+        else:
+            self.conn_label.config(text="CONNECTION STATUS: ONLINE", fg="#4caf50")
+
+        self.state_label.config(text=f"SYSTEM STATE: {local_state}")
+        self.lbl_left.config(text=f"LEFT\n{local_left} cm")
+        self.lbl_front.config(text=f"FRONT\n{local_front} cm")
+        self.lbl_right.config(text=f"RIGHT\n{local_right} cm")
+        
+        self.packet_label.config(text=f"Dropped Packets Count: {local_dropped}")
+
+        self.root.after(REFRESH_RATE_MS, self.update_dashboard)
+
+# ===========================================================================
+# 8. SYSTEM ENTRY POINT
+# ===========================================================================
+def main():
+    logging.info("Initializing exhibition control interface loop threads...")
+    logger = DataLogger()
+
+    comms = SerialManager(logger)
+    comms.start()
+
+    keyboard_hook = KeyboardController(command_sender_callback=comms.send_command)
+    keyboard_hook.start()
+
+    root = tk.Tk()
+    app = GUIDashboard(root, comms)
+    app.update_dashboard()
+
+    # Explicit, predictable GUI teardown binding
+    root.protocol("WM_DELETE_WINDOW", root.quit)
+
+    try:
+        root.mainloop()
+    finally:
+        logging.info("Teardown trigger processed. Clearing hardware pipeline states...")
+        keyboard_hook.stop()  
+        comms.stop()          
+        logger.close() 
+
+if __name__ == "__main__":
+    main()
